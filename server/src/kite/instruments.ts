@@ -1,14 +1,15 @@
 import { kite } from "./kiteClient";
 import { db } from "../db/db";
 
-// NSE/BSE equities, NFO F&O, and MCX commodities (crude oil, gold, silver, etc.).
-// Currency derivatives (CDS) are still out of scope.
-const SUPPORTED_EXCHANGES = ["NSE", "BSE", "NFO", "MCX"];
+// NSE/BSE equities, NFO F&O, BFO (BSE F&O — SENSEX/BANKEX options & futures), and MCX
+// commodities (crude oil, gold, silver, etc.). Currency derivatives (CDS) are still out of
+// scope.
+const SUPPORTED_EXCHANGES = ["NSE", "BSE", "NFO", "BFO", "MCX"];
 const SUPPORTED_INSTRUMENT_TYPES = new Set(["EQ", "FUT", "CE", "PE"]);
 
 // Bump this whenever the set of synced exchanges/instrument types changes, so existing
 // installs re-sync instead of trusting a stale "already have rows" cache.
-const SYNC_VERSION = "3";
+const SYNC_VERSION = "4";
 
 function getMeta(key: string): string | null {
   const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | undefined;

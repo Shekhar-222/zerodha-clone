@@ -227,6 +227,15 @@ function migrate() {
     db.pragma("foreign_keys = ON");
   }
 
+  // Patch up databases created before position-level stoploss/target and order remarks.
+  const orderCols = (db.prepare("PRAGMA table_info(orders)").all() as { name: string }[]).map((c) => c.name);
+  if (!orderCols.includes("position_exit")) {
+    db.exec("ALTER TABLE orders ADD COLUMN position_exit INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!orderCols.includes("remarks")) {
+    db.exec("ALTER TABLE orders ADD COLUMN remarks TEXT");
+  }
+
   // Patch up databases created before multiple watchlists (group_id column + the
   // per-group UNIQUE constraint, replacing the old per-user-only one).
   const watchlistCols = (db.prepare("PRAGMA table_info(watchlist)").all() as { name: string }[]).map(
@@ -386,14 +395,19 @@ export function initDb() {
 // Every instrument the app needs live prices for — used to resubscribe the Kite ticker
 // after a process/login restart, since the ticker itself has no memory of past subscriptions.
 export function getAllTrackedInstrumentTokens(): number[] {
+  // Expired contracts in a watchlist are hidden and no longer streamed (open positions and
+  // orders on them are still included until the expiry job settles/cancels them).
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
   const rows = db
     .prepare(
-      `SELECT instrument_token FROM watchlist
+      `SELECT w.instrument_token FROM watchlist w
+       LEFT JOIN instruments i ON i.instrument_token = w.instrument_token
+       WHERE i.expiry IS NULL OR i.expiry >= ?
        UNION
        SELECT instrument_token FROM positions WHERE quantity != 0
        UNION
        SELECT instrument_token FROM orders WHERE status = 'OPEN'`
     )
-    .all() as { instrument_token: number }[];
+    .all(today) as { instrument_token: number }[];
   return rows.map((r) => r.instrument_token);
 }

@@ -50,10 +50,30 @@ export function getPositions(userId: number = config.defaultUserId) {
     )
     .all(userId) as PositionRow[];
 
+  // The position's open stoploss/target exit orders (set from the Positions tab, or bracket
+  // legs) — newest first if there's more than one.
+  const exitOrder = db.prepare(
+    `SELECT trigger_price, price FROM orders
+     WHERE user_id = ? AND instrument_token = ? AND product = ? AND status = 'OPEN' AND bracket_role = ?
+     ORDER BY id DESC LIMIT 1`
+  );
+
   return rows.map((row) => {
     const ltp = getCachedLtp(row.instrument_token) ?? row.avg_price;
     const unrealized_pnl = (ltp - row.avg_price) * row.quantity * mcxUnitMultiplier(row.exchange, row.name);
-    return { ...row, ltp, unrealized_pnl };
+    const sl = exitOrder.get(userId, row.instrument_token, row.product, "SL") as
+      | { trigger_price: number | null; price: number | null }
+      | undefined;
+    const tgt = exitOrder.get(userId, row.instrument_token, row.product, "TARGET") as
+      | { trigger_price: number | null; price: number | null }
+      | undefined;
+    return {
+      ...row,
+      ltp,
+      unrealized_pnl,
+      stoploss: sl ? sl.trigger_price ?? sl.price : null,
+      target: tgt ? tgt.price ?? tgt.trigger_price : null,
+    };
   });
 }
 

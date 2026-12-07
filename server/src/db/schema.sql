@@ -82,6 +82,11 @@ CREATE TABLE IF NOT EXISTS orders (
   bracket_target REAL,
   bracket_parent_id INTEGER REFERENCES orders(id),
   bracket_role TEXT CHECK (bracket_role IN ('SL','TARGET')),
+  -- 1 = a stoploss/target set on an already-open position from the Positions tab (rather
+  -- than attached to an entry order); these are one-cancels-other per position.
+  position_exit INTEGER NOT NULL DEFAULT 0,
+  -- System note shown on the Orders tab, e.g. why an order was auto-placed or cancelled.
+  remarks TEXT,
   placed_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

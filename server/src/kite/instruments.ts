@@ -85,7 +85,7 @@ export async function syncInstrumentsIfNeeded(): Promise<void> {
 }
 
 const SEARCH_FIELDS =
-  "instrument_token, tradingsymbol, exchange, name, instrument_type, expiry, strike, lot_size";
+  "instrument_token, tradingsymbol, exchange, name, instrument_type, segment, expiry, strike, lot_size";
 
 const CONTRACT_TYPE_KEYWORDS = new Set(["CE", "PE", "FUT"]);
 
@@ -150,7 +150,7 @@ export function getInstrumentBySymbol(exchange: string, tradingsymbol: string) {
 export function getInstrumentByToken(token: number) {
   return db
     .prepare(
-      `SELECT instrument_token, tradingsymbol, exchange, name, lot_size, tick_size, instrument_type, expiry, strike
+      `SELECT instrument_token, tradingsymbol, exchange, name, lot_size, tick_size, instrument_type, segment, expiry, strike
        FROM instruments WHERE instrument_token = ?`
     )
     .get(token);
@@ -169,6 +169,50 @@ const INDEX_UNDERLYING_ALIAS: Record<string, string> = {
 
 export function resolveUnderlyingName(tradingsymbol: string): string {
   return INDEX_UNDERLYING_ALIAS[tradingsymbol] ?? tradingsymbol;
+}
+
+// F&O contract `name` → the spot index it settles against, where the two differ.
+const INDEX_SPOT_SYMBOL: Record<string, { exchange: string; tradingsymbol: string }> = {
+  NIFTY: { exchange: "NSE", tradingsymbol: "NIFTY 50" },
+  BANKNIFTY: { exchange: "NSE", tradingsymbol: "NIFTY BANK" },
+  FINNIFTY: { exchange: "NSE", tradingsymbol: "NIFTY FIN SERVICE" },
+  MIDCPNIFTY: { exchange: "NSE", tradingsymbol: "NIFTY MID SELECT" },
+  NIFTYNXT50: { exchange: "NSE", tradingsymbol: "NIFTY NEXT 50" },
+  SENSEX: { exchange: "BSE", tradingsymbol: "SENSEX" },
+  BANKEX: { exchange: "BSE", tradingsymbol: "BANKEX" },
+  SENSEX50: { exchange: "BSE", tradingsymbol: "SNSX50" },
+};
+
+/**
+ * The instrument an F&O contract's final settlement price comes from: the spot stock/index
+ * for NFO/BFO, or for MCX (no spot) the nearest futures contract on the same commodity that
+ * expires on or after the given date — MCX options settle against that future.
+ */
+export function getSettlementUnderlying(contract: {
+  exchange: string;
+  name: string | null;
+  expiry: string | null;
+}): { instrument_token: number; tradingsymbol: string; exchange: string } | undefined {
+  if (!contract.name) return undefined;
+
+  if (contract.exchange === "MCX") {
+    return db
+      .prepare(
+        `SELECT instrument_token, tradingsymbol, exchange FROM instruments
+         WHERE exchange = 'MCX' AND name = ? AND instrument_type = 'FUT' AND expiry >= ?
+         ORDER BY expiry LIMIT 1`
+      )
+      .get(contract.name, contract.expiry ?? "") as any;
+  }
+
+  const spotExchange = contract.exchange === "BFO" ? "BSE" : "NSE";
+  const target = INDEX_SPOT_SYMBOL[contract.name] ?? { exchange: spotExchange, tradingsymbol: contract.name };
+  return db
+    .prepare(
+      `SELECT instrument_token, tradingsymbol, exchange FROM instruments
+       WHERE exchange = ? AND tradingsymbol = ? AND instrument_type = 'EQ'`
+    )
+    .get(target.exchange, target.tradingsymbol) as any;
 }
 
 export function getOptionExpiries(underlyingName: string): string[] {

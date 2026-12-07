@@ -142,8 +142,18 @@ export function OrdersTable({
                   )}
                   {o.bracket_role && (
                     <div className="text-[12px] text-gray-400">
-                      {o.bracket_role === "SL" ? "Bracket stoploss leg" : "Bracket target leg"}
+                      {o.position_exit
+                        ? o.bracket_role === "SL"
+                          ? "Position stoploss"
+                          : "Position target"
+                        : o.bracket_role === "SL"
+                        ? "Bracket stoploss leg"
+                        : "Bracket target leg"}
                     </div>
+                  )}
+                  {o.remarks && <div className="text-[12px] text-gray-500">{o.remarks}</div>}
+                  {o.status !== "COMPLETE" && o.reject_reason && (
+                    <div className="text-[12px] text-gray-400">{o.reject_reason}</div>
                   )}
                 </td>
                 <td className="py-2.5 text-gray-500">{o.product}</td>

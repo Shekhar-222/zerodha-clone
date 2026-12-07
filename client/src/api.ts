@@ -21,7 +21,14 @@ export type Instrument = {
   expiry?: string | null;
   strike?: number | null;
   lot_size?: number;
+  /** "INDICES" for an index (NIFTY 50, SENSEX…), which can't be traded directly. */
+  segment?: string | null;
 };
+
+/** Indices can't be bought or sold — only their futures and options. */
+export function isIndex(i: { segment?: string | null }): boolean {
+  return i.segment === "INDICES";
+}
 
 export type WatchlistGroup = {
   id: number;
@@ -40,6 +47,7 @@ export type WatchlistItem = {
   lot_size?: number;
   expiry?: string | null;
   strike?: number | null;
+  segment?: string | null;
 };
 
 export type Order = {
@@ -60,6 +68,11 @@ export type Order = {
   bracket_target?: number | null;
   bracket_parent_id?: number | null;
   bracket_role?: "SL" | "TARGET" | null;
+  /** 1 = stoploss/target set on an open position from the Positions tab. */
+  position_exit?: number;
+  /** System note, e.g. an expiry auto-exit/settlement. */
+  remarks?: string | null;
+  reject_reason?: string | null;
   name?: string | null;
   instrument_type?: "EQ" | "FUT" | "CE" | "PE" | null;
   expiry?: string | null;
@@ -83,6 +96,9 @@ export type Position = {
   lot_size?: number | null;
   expiry?: string | null;
   strike?: number | null;
+  /** Open stoploss trigger / target price on this position, if set. */
+  stoploss?: number | null;
+  target?: number | null;
 };
 
 export type Holding = {
@@ -245,6 +261,12 @@ export const api = {
     }),
 
   getPositions: () => request<Position[]>("/api/portfolio/positions"),
+  setPositionExits: (input: {
+    instrument_token: number;
+    product: "MIS" | "CNC" | "NRML";
+    stoploss: number | null;
+    target: number | null;
+  }) => request<{ ok: boolean }>("/api/portfolio/positions/exits", { method: "PUT", body: JSON.stringify(input) }),
   getHoldings: () => request<Holding[]>("/api/portfolio/holdings"),
   getFunds: () => request<Funds>("/api/portfolio/funds"),
   getTransactions: () => request<Transaction[]>("/api/portfolio/transactions"),

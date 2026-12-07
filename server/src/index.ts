@@ -15,6 +15,7 @@ import { quotesRouter } from "./routes/quotes";
 import { ordersRouter } from "./routes/orders";
 import { portfolioRouter } from "./routes/portfolio";
 import { scheduleDailyOrderReset } from "./services/dailyReset";
+import { startExpiryWatcher } from "./services/expiryService";
 
 initDb();
 
@@ -117,6 +118,9 @@ async function connect() {
 }
 
 connect().finally(() => {
+  // Started after the Kite session is up, since settling an expired contract needs
+  // historical prices (a sweep without a session just retries 30s later anyway).
+  startExpiryWatcher();
   setInterval(() => {
     ensureSession().catch((err) => console.error("[server] session check failed", err));
   }, 5 * 60 * 1000);

@@ -8,7 +8,7 @@ import {
   TickMarkType,
   UTCTimestamp,
 } from "lightweight-charts";
-import { api, Candle, Instrument } from "../api";
+import { api, Candle, Instrument, isIndex } from "../api";
 import { formatContractLabel } from "../formatContract";
 import { OrderWindow } from "./OrderWindow";
 
@@ -296,20 +296,26 @@ export function ChartPanel({
           ))}
         </div>
 
-        <div className="flex gap-2">
-          <button
-            onClick={() => setOrder("BUY")}
-            className="rounded bg-link px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-600"
-          >
-            BUY
-          </button>
-          <button
-            onClick={() => setOrder("SELL")}
-            className="rounded bg-loss px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-600"
-          >
-            SELL
-          </button>
-        </div>
+        {isIndex(instrument) ? (
+          <div className="text-xs text-gray-400">
+            Indices can't be bought or sold directly — trade its futures or options instead
+          </div>
+        ) : (
+          <div className="flex gap-2">
+            <button
+              onClick={() => setOrder("BUY")}
+              className="rounded bg-link px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-600"
+            >
+              BUY
+            </button>
+            <button
+              onClick={() => setOrder("SELL")}
+              className="rounded bg-loss px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-600"
+            >
+              SELL
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="relative mt-3 h-[540px]">

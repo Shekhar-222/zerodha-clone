@@ -2,6 +2,43 @@ import { chromium, Page } from "playwright";
 import fs from "fs";
 import path from "path";
 import { kite } from "./kiteClient";
+
+/**
+ * Playwright normally launches the exact browser build it was released with, and fails if
+ * that build was never downloaded. If it's missing, fall back to any headless Chromium already
+ * in Playwright's browser folder (e.g. one installed by another project), newest first.
+ * PLAYWRIGHT_CHROMIUM_PATH in .env overrides both. Returns undefined to use Playwright's own.
+ */
+function findChromiumExecutable(): string | undefined {
+  if (process.env.PLAYWRIGHT_CHROMIUM_PATH) return process.env.PLAYWRIGHT_CHROMIUM_PATH;
+  try {
+    if (fs.existsSync(chromium.executablePath())) return undefined;
+  } catch {
+    // fall through to the search below
+  }
+  const root =
+    process.env.PLAYWRIGHT_BROWSERS_PATH ||
+    (process.platform === "win32"
+      ? path.join(process.env.LOCALAPPDATA ?? "", "ms-playwright")
+      : path.join(process.env.HOME ?? "", process.platform === "darwin" ? "Library/Caches" : ".cache", "ms-playwright"));
+  if (!fs.existsSync(root)) return undefined;
+  const exeName = process.platform === "win32" ? "chrome-headless-shell.exe" : "chrome-headless-shell";
+  const dirs = fs
+    .readdirSync(root)
+    .filter((d) => d.startsWith("chromium_headless_shell-"))
+    .sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1]));
+  for (const dir of dirs) {
+    const dirPath = path.join(root, dir);
+    for (const sub of fs.readdirSync(dirPath)) {
+      const candidate = path.join(dirPath, sub, exeName);
+      if (fs.existsSync(candidate)) {
+        console.log(`[auto-login] Playwright's own browser is missing — using ${candidate}`);
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
 import { config } from "../config";
 import { generateTotp, totpMsRemaining } from "./totp";
 
@@ -72,7 +109,10 @@ async function runAutoLogin(): Promise<boolean> {
   }
 
   console.log("[auto-login] starting headless Kite login...");
-  const context = await chromium.launchPersistentContext(PROFILE_DIR, { headless: true });
+  const context = await chromium.launchPersistentContext(PROFILE_DIR, {
+    headless: true,
+    executablePath: findChromiumExecutable(),
+  });
   let page: Page | undefined;
   try {
     page = context.pages()[0] ?? (await context.newPage());

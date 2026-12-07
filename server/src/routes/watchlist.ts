@@ -3,6 +3,7 @@ import { db } from "../db/db";
 import { config } from "../config";
 import { getInstrumentByToken } from "../kite/instruments";
 import { subscribeTokens } from "../kite/ticker";
+import { todayIst } from "../services/marketHours";
 
 export const watchlistRouter = Router();
 
@@ -80,13 +81,15 @@ watchlistRouter.get("/", (req, res) => {
   const rows = db
     .prepare(
       `SELECT w.id, w.tradingsymbol, w.exchange, w.instrument_token, w.sort_order,
-              i.name, i.instrument_type, i.lot_size, i.expiry, i.strike
+              i.name, i.instrument_type, i.segment, i.lot_size, i.expiry, i.strike
        FROM watchlist w
        LEFT JOIN instruments i ON i.instrument_token = w.instrument_token
        WHERE w.user_id = ? AND w.group_id = ?
+         -- Expired contracts are hidden (and not streamed); the rows stay in the DB.
+         AND (i.expiry IS NULL OR i.expiry >= ?)
        ORDER BY w.sort_order, w.id`
     )
-    .all(config.defaultUserId, groupId);
+    .all(config.defaultUserId, groupId, todayIst());
   res.json(rows);
 });
 

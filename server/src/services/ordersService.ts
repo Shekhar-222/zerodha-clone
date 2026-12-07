@@ -13,6 +13,7 @@ import {
   setPositionMargin,
 } from "./portfolioService";
 import { calculateOrderCosts } from "./marginService";
+import { expiryExitTimeLabel, expiryState, isMarketOpen, marketClosedReason } from "./marketHours";
 
 const FNO_TYPES = new Set(["FUT", "CE", "PE"]);
 
@@ -94,6 +95,8 @@ export type OrderRow = {
   bracket_target: number | null;
   bracket_parent_id: number | null;
   bracket_role: "SL" | "TARGET" | null;
+  position_exit: number;
+  remarks: string | null;
   placed_at: string;
   updated_at: string;
   name?: string | null;
@@ -132,11 +135,13 @@ function insertOrderRow(order: {
   bracketTarget?: number | null;
   bracketParentId?: number | null;
   bracketRole?: "SL" | "TARGET" | null;
+  positionExit?: boolean;
+  remarks?: string | null;
 }): OrderRow {
   const result = db
     .prepare(
-      `INSERT INTO orders (user_id, tradingsymbol, exchange, instrument_token, transaction_type, order_type, product, quantity, price, trigger_price, bracket_stoploss, bracket_target, bracket_parent_id, bracket_role)
-       VALUES (@userId, @tradingsymbol, @exchange, @instrumentToken, @transactionType, @orderType, @product, @quantity, @price, @triggerPrice, @bracketStoploss, @bracketTarget, @bracketParentId, @bracketRole)`
+      `INSERT INTO orders (user_id, tradingsymbol, exchange, instrument_token, transaction_type, order_type, product, quantity, price, trigger_price, bracket_stoploss, bracket_target, bracket_parent_id, bracket_role, position_exit, remarks)
+       VALUES (@userId, @tradingsymbol, @exchange, @instrumentToken, @transactionType, @orderType, @product, @quantity, @price, @triggerPrice, @bracketStoploss, @bracketTarget, @bracketParentId, @bracketRole, @positionExit, @remarks)`
     )
     .run({
       triggerPrice: null,
@@ -144,21 +149,67 @@ function insertOrderRow(order: {
       bracketTarget: null,
       bracketParentId: null,
       bracketRole: null,
+      remarks: null,
       ...order,
+      positionExit: order.positionExit ? 1 : 0,
     });
 
   return db.prepare("SELECT * FROM orders WHERE id = ?").get(result.lastInsertRowid) as OrderRow;
 }
 
-/** When one leg of a bracket (SL/TARGET) fills or is cancelled, the other is no longer
- * needed — the position it was guarding is already closed — so cancel it too (OCO). */
-function cancelBracketSibling(order: OrderRow, reason: string) {
-  if (!order.bracket_parent_id) return;
-  const sibling = db
-    .prepare("SELECT * FROM orders WHERE bracket_parent_id = ? AND id != ? AND status = 'OPEN'")
-    .get(order.bracket_parent_id, order.id) as OrderRow | undefined;
-  if (sibling) {
-    markOrder(sibling.id, { status: "CANCELLED", reject_reason: reason });
+/** When a stoploss/target exit order fills, the other one guarding the same position is no
+ * longer needed, so cancel it too (one-cancels-other). Bracket legs pair up through their
+ * entry order; stoploss/target set from the Positions tab pair up per position. Only a fill
+ * does this — cancelling one leg by hand leaves the other in place. */
+function cancelExitSiblings(order: OrderRow) {
+  const reason = "Cancelled: the other stoploss/target order was filled";
+  if (order.bracket_parent_id) {
+    const siblings = db
+      .prepare("SELECT id FROM orders WHERE bracket_parent_id = ? AND id != ? AND status = 'OPEN'")
+      .all(order.bracket_parent_id, order.id) as { id: number }[];
+    for (const s of siblings) markOrder(s.id, { status: "CANCELLED", reject_reason: reason });
+  }
+  if (order.position_exit) {
+    const siblings = db
+      .prepare(
+        `SELECT id FROM orders WHERE user_id = ? AND instrument_token = ? AND product = ?
+         AND position_exit = 1 AND id != ? AND status = 'OPEN'`
+      )
+      .all(order.user_id, order.instrument_token, order.product, order.id) as { id: number }[];
+    for (const s of siblings) markOrder(s.id, { status: "CANCELLED", reject_reason: reason });
+  }
+}
+
+/**
+ * Keeps a position's open stoploss/target orders in step with what's actually left of it:
+ * after a partial exit each role is trimmed so it only closes the remaining quantity, and
+ * once the position is flat (or has flipped sides) they're cancelled — so an exit order can
+ * never open fresh exposure on its own.
+ */
+function syncExitOrdersToPosition(userId: number, instrumentToken: number, product: string) {
+  const qty = getPositionQuantity(instrumentToken, product, userId);
+  const exitSide = qty > 0 ? "SELL" : "BUY";
+  const exits = db
+    .prepare(
+      `SELECT * FROM orders WHERE user_id = ? AND instrument_token = ? AND product = ?
+       AND status = 'OPEN' AND bracket_role IS NOT NULL ORDER BY id ASC`
+    )
+    .all(userId, instrumentToken, product) as OrderRow[];
+
+  const remainingByRole: Record<string, number> = { SL: Math.abs(qty), TARGET: Math.abs(qty) };
+  for (const o of exits) {
+    if (qty === 0 || o.transaction_type !== exitSide) {
+      markOrder(o.id, { status: "CANCELLED", reject_reason: "Cancelled: position was exited" });
+      continue;
+    }
+    const role = o.bracket_role as string;
+    const allowed = Math.min(o.quantity, remainingByRole[role]);
+    remainingByRole[role] -= allowed;
+    if (allowed === 0) {
+      markOrder(o.id, { status: "CANCELLED", reject_reason: "Cancelled: position was exited" });
+    } else if (allowed < o.quantity) {
+      markOrder(o.id, { quantity: allowed });
+    }
   }
 }
 
@@ -207,7 +258,7 @@ function markOrder(id: number, fields: Partial<OrderRow>) {
   });
 }
 
-async function fillOrder(order: OrderRow, fillPrice: number) {
+async function fillOrder(order: OrderRow, fillPrice: number, note?: string) {
   markOrder(order.id, { status: "COMPLETE", filled_price: fillPrice });
 
   db.prepare(
@@ -314,7 +365,7 @@ async function fillOrder(order: OrderRow, fillPrice: number) {
       orderId: order.id,
       type: order.transaction_type,
       amount: cashDelta,
-      description: `${parts[0]} (${parts.slice(1).join(", ") || "no margin change"})`,
+      description: `${note ? `${note}: ` : ""}${parts[0]} (${parts.slice(1).join(", ") || "no margin change"})`,
     });
   } else {
     const notional = order.quantity * fillPrice;
@@ -344,7 +395,8 @@ async function fillOrder(order: OrderRow, fillPrice: number) {
     });
   }
 
-  cancelBracketSibling(order, "Cancelled: other bracket leg was filled");
+  cancelExitSiblings(order);
+  syncExitOrdersToPosition(order.user_id, order.instrument_token, order.product);
   await createBracketLegs(order, fillPrice);
 
   const updated = db.prepare("SELECT * FROM orders WHERE id = ?").get(order.id) as OrderRow;
@@ -519,10 +571,46 @@ export async function placeOrder(input: {
   }
 
   const instrument = getInstrumentByToken(input.instrumentToken) as
-    | { tradingsymbol: string; exchange: string; lot_size: number; instrument_type: string }
+    | {
+        tradingsymbol: string;
+        exchange: string;
+        lot_size: number;
+        instrument_type: string;
+        segment: string | null;
+        expiry: string | null;
+      }
     | undefined;
   if (!instrument) {
     throw new OrderValidationError("Unknown instrument");
+  }
+
+  const expiry = expiryState(instrument.expiry, instrument.exchange);
+  if (expiry === "expired") {
+    throw new OrderValidationError(`${instrument.tradingsymbol} expired on ${instrument.expiry} and can no longer be traded`);
+  }
+  if (expiry === "past_exit_time") {
+    throw new OrderValidationError(
+      `${instrument.tradingsymbol} expires today — trading stopped at ${expiryExitTimeLabel(instrument.exchange)} IST`
+    );
+  }
+
+  // Indices aren't tradable instruments — only their futures/options are. The one exception
+  // is squaring off an index position that already exists (e.g. from before this rule).
+  if (instrument.segment === "INDICES") {
+    const currentQty = getPositionQuantity(input.instrumentToken, input.product, userId);
+    const signed = input.transactionType === "BUY" ? input.quantity : -input.quantity;
+    const onlyCloses = currentQty !== 0 && Math.sign(signed) !== Math.sign(currentQty) && input.quantity <= Math.abs(currentQty);
+    if (!onlyCloses) {
+      throw new OrderValidationError(
+        `${instrument.tradingsymbol} is an index and can't be bought or sold directly — trade its futures or options instead`
+      );
+    }
+  }
+
+  // Market orders need a live market to fill against. Limit/stoploss orders are accepted any
+  // time and simply wait on the book until the market opens (see tryMatchOrder).
+  if (input.orderType === "MARKET" && !isMarketOpen(instrument.exchange)) {
+    throw new OrderValidationError(`${marketClosedReason(instrument.exchange)} — market orders can't be placed now`);
   }
 
   if (FNO_TYPES.has(instrument.instrument_type)) {
@@ -634,6 +722,7 @@ export async function placeOrder(input: {
 
   // In case a plain LIMIT is already crossable against the last known price (SL/SL-M can't
   // be, since the direction check above guarantees the trigger hasn't already passed).
+  // tryMatchOrder itself leaves it waiting if the market is closed.
   const ltp = getCachedLtp(input.instrumentToken);
   if (ltp !== undefined) {
     await tryMatchOrder(order, ltp);
@@ -647,8 +736,18 @@ async function tryMatchOrder(order: OrderRow, ltp: number) {
 
   // Re-check against the DB: a bracket sibling processed earlier in the same tick batch may
   // have just cancelled this order, and the in-memory snapshot passed in wouldn't reflect it.
-  const fresh = db.prepare("SELECT status FROM orders WHERE id = ?").get(order.id) as { status: string } | undefined;
+  const fresh = db.prepare("SELECT status, quantity FROM orders WHERE id = ?").get(order.id) as
+    | { status: string; quantity: number }
+    | undefined;
   if (!fresh || fresh.status !== "OPEN") return;
+  // A partial exit may have trimmed this stoploss/target since the snapshot was taken.
+  order = { ...order, quantity: fresh.quantity };
+
+  // Resting orders only fill while the exchange is open, and never on a contract that has
+  // reached its expiry cut-off (the expiry job cancels those).
+  if (!isMarketOpen(order.exchange)) return;
+  const instrument = getInstrumentByToken(order.instrument_token) as { expiry: string | null } | undefined;
+  if (expiryState(instrument?.expiry, order.exchange) !== "live") return;
 
   if (order.order_type === "LIMIT") {
     if (order.price === null) return;
@@ -724,16 +823,27 @@ async function enforceRiskLimits() {
       // as soon as the account is back above zero so older positions are left untouched.
       const positions = db
         .prepare(
-          `SELECT p.instrument_token, p.product, p.quantity, p.tradingsymbol FROM positions p
+          `SELECT p.instrument_token, p.product, p.quantity, p.tradingsymbol, p.exchange, i.expiry FROM positions p
            JOIN instruments i ON i.instrument_token = p.instrument_token
            WHERE p.user_id = ? AND p.quantity != 0 AND i.instrument_type IN ('FUT','CE','PE')
            ORDER BY p.opened_at DESC, p.id DESC`
         )
-        .all(userId) as { instrument_token: number; product: "MIS" | "NRML"; quantity: number; tradingsymbol: string }[];
+        .all(userId) as {
+        instrument_token: number;
+        product: "MIS" | "NRML";
+        quantity: number;
+        tradingsymbol: string;
+        exchange: string;
+        expiry: string | null;
+      }[];
 
       for (const pos of positions) {
         const current = getFunds(userId);
         if (current && current.available_balance > 0) break;
+        // Square-off is a market order, so it waits for this exchange to open; contracts at
+        // their expiry cut-off are closed by the expiry job instead.
+        if (!isMarketOpen(pos.exchange)) continue;
+        if (expiryState(pos.expiry, pos.exchange) !== "live") continue;
 
         console.warn(
           `[rms] user ${userId}: available ₹${(current?.available_balance ?? 0).toFixed(2)} ≤ 0, auto squaring off ${pos.tradingsymbol} (${pos.product})`
@@ -781,9 +891,151 @@ export function cancelOrder(orderId: number, userId: number = config.defaultUser
   if (!order) throw new OrderValidationError("Order not found");
   if (order.status !== "OPEN") throw new OrderValidationError("Only open orders can be cancelled");
 
+  // Cancelling one of a stoploss/target pair leaves the other in place — the position is
+  // still open, so it may still want the remaining protection.
   markOrder(orderId, { status: "CANCELLED" });
-  cancelBracketSibling(order, "Cancelled: other bracket leg was cancelled");
   return db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId) as OrderRow;
+}
+
+/** Cancels every open order on one instrument for a user (all products), with a reason. */
+export function cancelOpenOrdersForInstrument(userId: number, instrumentToken: number, reason: string) {
+  db.prepare(
+    `UPDATE orders SET status = 'CANCELLED', reject_reason = ?, updated_at = datetime('now')
+     WHERE user_id = ? AND instrument_token = ? AND status = 'OPEN'`
+  ).run(reason, userId, instrumentToken);
+}
+
+/**
+ * A market order the system places on the user's behalf at a known price — the expiry
+ * auto-exit and final settlement. Bypasses placeOrder's checks on purpose: these run exactly
+ * when ordinary trading is blocked (past the expiry cut-off, or after the contract expired).
+ */
+export async function executeSystemOrder(params: {
+  userId: number;
+  instrumentToken: number;
+  product: "MIS" | "CNC" | "NRML";
+  transactionType: "BUY" | "SELL";
+  quantity: number;
+  price: number;
+  remarks: string;
+}): Promise<OrderRow> {
+  const instrument = getInstrumentByToken(params.instrumentToken) as
+    | { tradingsymbol: string; exchange: string }
+    | undefined;
+  if (!instrument) throw new OrderValidationError("Unknown instrument");
+
+  const order = insertOrderRow({
+    userId: params.userId,
+    tradingsymbol: instrument.tradingsymbol,
+    exchange: instrument.exchange,
+    instrumentToken: params.instrumentToken,
+    transactionType: params.transactionType,
+    orderType: "MARKET",
+    product: params.product,
+    quantity: params.quantity,
+    price: null,
+    remarks: params.remarks,
+  });
+  await fillOrder(order, params.price, params.remarks);
+  return db.prepare("SELECT * FROM orders WHERE id = ?").get(order.id) as OrderRow;
+}
+
+/**
+ * Sets, changes or removes the stoploss and target on an open position (Positions tab).
+ * Each is a single exit order sized to the whole position: stoploss as SL-M at the trigger,
+ * target as a LIMIT. Passing null for one removes it. Any existing stoploss/target orders on
+ * the position (including bracket legs) are replaced, so the position has at most one of each.
+ */
+export async function setPositionExits(params: {
+  userId?: number;
+  instrumentToken: number;
+  product: "MIS" | "CNC" | "NRML";
+  stoploss: number | null;
+  target: number | null;
+}) {
+  const userId = params.userId ?? config.defaultUserId;
+  const { instrumentToken, product, stoploss, target } = params;
+
+  const qty = getPositionQuantity(instrumentToken, product, userId);
+  if (qty === 0) throw new OrderValidationError("No open position to protect");
+
+  const instrument = getInstrumentByToken(instrumentToken) as
+    | { tradingsymbol: string; exchange: string; expiry: string | null }
+    | undefined;
+  if (!instrument) throw new OrderValidationError("Unknown instrument");
+  if (expiryState(instrument.expiry, instrument.exchange) !== "live") {
+    throw new OrderValidationError(`${instrument.tradingsymbol} has reached its expiry cut-off`);
+  }
+
+  const isLong = qty > 0;
+  const exitSide: "BUY" | "SELL" = isLong ? "SELL" : "BUY";
+  if (stoploss !== null || target !== null) {
+    const ltp = await resolveLtp(instrumentToken, instrument.exchange, instrument.tradingsymbol);
+    if (stoploss !== null) {
+      if (!(stoploss > 0)) throw new OrderValidationError("Stoploss price must be greater than zero");
+      if (isLong && stoploss >= ltp)
+        throw new OrderValidationError(`Stoploss must be below the current price (₹${ltp.toFixed(2)}) for a buy position`);
+      if (!isLong && stoploss <= ltp)
+        throw new OrderValidationError(`Stoploss must be above the current price (₹${ltp.toFixed(2)}) for a sell position`);
+    }
+    if (target !== null) {
+      if (!(target > 0)) throw new OrderValidationError("Target price must be greater than zero");
+      if (isLong && target <= ltp)
+        throw new OrderValidationError(`Target must be above the current price (₹${ltp.toFixed(2)}) for a buy position`);
+      if (!isLong && target >= ltp)
+        throw new OrderValidationError(`Target must be below the current price (₹${ltp.toFixed(2)}) for a sell position`);
+    }
+  }
+
+  const applyRole = (role: "SL" | "TARGET", value: number | null) => {
+    const existing = db
+      .prepare(
+        `SELECT * FROM orders WHERE user_id = ? AND instrument_token = ? AND product = ?
+         AND status = 'OPEN' AND bracket_role = ?`
+      )
+      .all(userId, instrumentToken, product, role) as OrderRow[];
+
+    if (value === null) {
+      for (const o of existing) {
+        markOrder(o.id, { status: "CANCELLED", reject_reason: `${role === "SL" ? "Stoploss" : "Target"} removed` });
+      }
+      return;
+    }
+
+    const priceFields =
+      role === "SL"
+        ? { order_type: "SL-M" as const, trigger_price: value, price: null }
+        : { order_type: "LIMIT" as const, trigger_price: null, price: value };
+
+    if (existing.length === 1 && existing[0].position_exit === 1) {
+      markOrder(existing[0].id, { ...priceFields, quantity: Math.abs(qty), transaction_type: exitSide, triggered: 0 });
+      return;
+    }
+    for (const o of existing) {
+      markOrder(o.id, { status: "CANCELLED", reject_reason: "Replaced by the position's new stoploss/target" });
+    }
+    insertOrderRow({
+      userId,
+      tradingsymbol: instrument.tradingsymbol,
+      exchange: instrument.exchange,
+      instrumentToken,
+      transactionType: exitSide,
+      orderType: priceFields.order_type,
+      product,
+      quantity: Math.abs(qty),
+      price: priceFields.price,
+      triggerPrice: priceFields.trigger_price,
+      bracketRole: role,
+      positionExit: true,
+    });
+  };
+
+  db.transaction(() => {
+    applyRole("SL", stoploss);
+    applyRole("TARGET", target);
+  })();
+
+  subscribeTokens([instrumentToken]);
 }
 
 export function listOrders(userId: number = config.defaultUserId): OrderRow[] {

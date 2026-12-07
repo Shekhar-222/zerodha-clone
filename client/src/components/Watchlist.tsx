@@ -13,7 +13,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api, Instrument, WatchlistGroup, WatchlistItem } from "../api";
+import { api, Instrument, isIndex, WatchlistGroup, WatchlistItem } from "../api";
 import { OrderWindow } from "./OrderWindow";
 import { OptionChain } from "./OptionChain";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -39,6 +39,7 @@ function toInstrument(item: WatchlistItem): Instrument {
     lot_size: item.lot_size,
     expiry: item.expiry,
     strike: item.strike,
+    segment: item.segment,
   };
 }
 
@@ -461,20 +462,31 @@ export function Watchlist({
               )}
 
               <div className="absolute inset-y-0 right-2 hidden items-center gap-1.5 bg-white pl-6 group-hover:flex">
-                <button
-                  onClick={() => setOrder({ instrument: toInstrument(item), side: "BUY" })}
-                  className="flex h-7 w-8 items-center justify-center rounded bg-link text-xs font-semibold text-white hover:bg-blue-600"
-                  title="Buy"
-                >
-                  B
-                </button>
-                <button
-                  onClick={() => setOrder({ instrument: toInstrument(item), side: "SELL" })}
-                  className="flex h-7 w-8 items-center justify-center rounded bg-loss text-xs font-semibold text-white hover:bg-red-600"
-                  title="Sell"
-                >
-                  S
-                </button>
+                {isIndex(item) ? (
+                  <span
+                    className="mr-1 text-[11px] leading-tight text-gray-400"
+                    title="Indices can't be bought or sold directly — trade its futures or options instead"
+                  >
+                    Index · trade F&amp;O
+                  </span>
+                ) : (
+                  <>
+                    <button
+                      onClick={() => setOrder({ instrument: toInstrument(item), side: "BUY" })}
+                      className="flex h-7 w-8 items-center justify-center rounded bg-link text-xs font-semibold text-white hover:bg-blue-600"
+                      title="Buy"
+                    >
+                      B
+                    </button>
+                    <button
+                      onClick={() => setOrder({ instrument: toInstrument(item), side: "SELL" })}
+                      className="flex h-7 w-8 items-center justify-center rounded bg-loss text-xs font-semibold text-white hover:bg-red-600"
+                      title="Sell"
+                    >
+                      S
+                    </button>
+                  </>
+                )}
                 <button
                   onClick={() => onOpenChart(toInstrument(item))}
                   className="flex h-7 w-8 items-center justify-center rounded border border-gray-200 text-gray-500 hover:bg-gray-50"

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api, Instrument, Position } from "../api";
 import { EmptyState } from "./EmptyState";
 import { OrderWindow } from "./OrderWindow";
+import { PositionExitDialog } from "./PositionExitDialog";
 import { formatContractLabel } from "../formatContract";
 import { mcxUnitMultiplier } from "../mcxLotSizes";
 
@@ -80,6 +81,7 @@ export function PositionsTable({
   onChanged: () => void;
 }) {
   const [exiting, setExiting] = useState<Position | null>(null);
+  const [protecting, setProtecting] = useState<Position | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [instantExitingIds, setInstantExitingIds] = useState<Set<number>>(new Set());
   const [exitError, setExitError] = useState<string | null>(null);
@@ -105,7 +107,8 @@ export function PositionsTable({
 
   async function exitSelected() {
     const toExit = positions.filter((p) => selected.has(p.id));
-    await Promise.all(
+    setExitError(null);
+    const results = await Promise.allSettled(
       toExit.map((p) =>
         api.placeOrder({
           instrument_token: p.instrument_token,
@@ -116,6 +119,9 @@ export function PositionsTable({
         })
       )
     );
+    // e.g. market closed — surface the reason instead of failing silently.
+    const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (failed) setExitError(`Could not exit: ${failed.reason?.message ?? "order failed"}`);
     setSelected(new Set());
     onChanged();
   }
@@ -182,7 +188,8 @@ export function PositionsTable({
             <th className="py-2 font-normal">P&L</th>
             <th className="py-2 font-normal">Margin used</th>
             <th className="py-2 font-normal">P&L %</th>
-            <th className="w-14 py-2 font-normal"></th>
+            <th className="py-2 font-normal">SL / Target</th>
+            <th className="w-24 py-2 font-normal"></th>
           </tr>
         </thead>
         <tbody>
@@ -240,11 +247,35 @@ export function PositionsTable({
                 >
                   {pnlPct === null ? "—" : `${pnlPct.toFixed(2)}%`}
                 </td>
+                <td className="py-2.5 text-[13px] tabular-nums">
+                  <button
+                    onClick={() => setProtecting(p)}
+                    title="Add or change stoploss / target"
+                    className="rounded px-1.5 py-0.5 hover:bg-gray-100"
+                  >
+                    {p.stoploss == null && p.target == null ? (
+                      <span className="text-link">+ Add</span>
+                    ) : (
+                      <>
+                        <span className="text-loss">{p.stoploss != null ? p.stoploss.toFixed(2) : "—"}</span>
+                        <span className="text-gray-300"> / </span>
+                        <span className="text-gain">{p.target != null ? p.target.toFixed(2) : "—"}</span>
+                      </>
+                    )}
+                  </button>
+                </td>
                 <td
-                  className={`py-2.5 transition-opacity group-hover:opacity-100 ${
+                  className={`whitespace-nowrap py-2.5 transition-opacity group-hover:opacity-100 ${
                     instantExitingIds.has(p.id) ? "opacity-100" : "opacity-0"
                   }`}
                 >
+                  <button
+                    onClick={() => setProtecting(p)}
+                    title="Add or change stoploss / target"
+                    className="mr-1 rounded border border-gray-200 px-2 py-1 text-xs text-gray-700 hover:bg-gray-50"
+                  >
+                    SL
+                  </button>
                   {instantExit ? (
                     <button
                       onClick={() => instantExitPosition(p)}
@@ -289,6 +320,7 @@ export function PositionsTable({
               {totalPnlPct === null ? "—" : `${totalPnlPct.toFixed(2)}%`}
             </td>
             <td></td>
+            <td></td>
           </tr>
         </tfoot>
       </table>
@@ -303,6 +335,15 @@ export function PositionsTable({
             Exit {selected.size} position{selected.size > 1 ? "s" : ""}
           </button>
         </div>
+      )}
+
+      {protecting && (
+        <PositionExitDialog
+          position={protecting}
+          ltp={ltpByToken[protecting.instrument_token] ?? protecting.ltp}
+          onClose={() => setProtecting(null)}
+          onSaved={onChanged}
+        />
       )}
 
       {exiting && (

@@ -21,6 +21,7 @@ const LOSS = "#eb5b3c";
 const IST = "Asia/Kolkata";
 const TIMEFRAMES = [1, 2, 3, 5, 15];
 const HELD = "#7c3aed"; // "if held" line after the exit
+const SHOW_HELD_KEY = "mtmChart.showHeld"; // remembered on/off choice for the "if held" line
 
 function istTime(t: number, withDate = false): string {
   return new Date(t * 1000).toLocaleString("en-IN", {
@@ -76,7 +77,11 @@ export function TradeMtmChart({
   const [error, setError] = useState<string | null>(null);
   const [timeframe, setTimeframe] = useState(1);
   const [liveMtm, setLiveMtm] = useState<number | null>(null);
-  const [showHeld, setShowHeld] = useState(true);
+  const [showHeld, setShowHeldState] = useState(() => localStorage.getItem(SHOW_HELD_KEY) === "1");
+  const setShowHeld = (on: boolean) => {
+    setShowHeldState(on);
+    localStorage.setItem(SHOW_HELD_KEY, on ? "1" : "0");
+  };
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const mtmSeriesRef = useRef<ISeriesApi<"Baseline"> | null>(null);
@@ -260,13 +265,6 @@ export function TradeMtmChart({
             )}
           </div>
 
-          {afterExit && (
-            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-gray-600">
-              <input type="checkbox" checked={showHeld} onChange={(e) => setShowHeld(e.target.checked)} />
-              <span className="inline-block h-0 w-4 border-t-2 border-dashed" style={{ borderColor: HELD }} />
-              If held
-            </label>
-          )}
 
           <div className="ml-4 flex gap-1.5">
             {TIMEFRAMES.map((m) => (
@@ -282,6 +280,29 @@ export function TradeMtmChart({
               </button>
             ))}
           </div>
+
+          {data && !isLive && (
+            <label
+              className={`flex items-center gap-2 rounded border px-2.5 py-1 text-xs font-medium ${
+                afterExit ? "cursor-pointer" : "cursor-not-allowed opacity-50"
+              } ${showHeld && afterExit ? "border-violet-300 bg-violet-50 text-violet-700" : "border-gray-200 text-gray-600"}`}
+              title={
+                afterExit
+                  ? "Show what the MTM would have done had you not exited (rest of that day + next trading session)"
+                  : "Kite has no prices after this exit"
+              }
+            >
+              <input
+                type="checkbox"
+                className="accent-violet-600"
+                checked={showHeld && !!afterExit}
+                disabled={!afterExit}
+                onChange={(e) => setShowHeld(e.target.checked)}
+              />
+              <span className="inline-block h-0 w-4 border-t-2 border-dashed" style={{ borderColor: HELD }} />
+              Show if held (next day)
+            </label>
+          )}
 
           {data && (
             <div className="ml-auto flex items-center gap-4 text-sm">
@@ -333,6 +354,7 @@ export function TradeMtmChart({
           MTM is gross (before charges), marked at each candle close. Arrows mark the entry and exit fills.
           {isLive && " Live: the last point follows the market price; the history refreshes every minute."}
           {afterExit &&
+            showHeld &&
             " Dashed purple: the MTM had you kept the position (as it was just before the exit) for the rest of that day and the next trading session."}
         </div>
       </div>

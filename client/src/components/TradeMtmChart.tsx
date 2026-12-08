@@ -5,6 +5,7 @@ import {
   createChart,
   createSeriesMarkers,
   IChartApi,
+  ISeriesApi,
   LineSeries,
   LineStyle,
   SeriesMarker,
@@ -12,7 +13,7 @@ import {
   UTCTimestamp,
 } from "lightweight-charts";
 import { X } from "lucide-react";
-import { api, PnlSummaryItem, TradeMtm } from "../api";
+import { TradeMtm } from "../api";
 import { formatContractLabel } from "../formatContract";
 
 const GAIN = "#00a862";
@@ -50,22 +51,55 @@ function resample(points: TradeMtm["points"], minutes: number): TradeMtm["points
   return out;
 }
 
-/** Stockmock-style MTM chart for one exited trade: running P&L (green above 0, red below) on
- * the right axis, the underlying as a dotted line on the left axis, entry/exit markers. */
-export function TradeMtmChart({ item, onClose }: { item: PnlSummaryItem; onClose: () => void }) {
+type ContractInfo = Parameters<typeof formatContractLabel>[0] & { exchange: string };
+
+// An open position's chart is rebuilt from Kite candles this often; in between, live ticks
+// move its last point.
+const LIVE_REFRESH_MS = 60_000;
+
+/** Stockmock-style MTM chart for one trade: running P&L (green above 0, red below) on the right
+ * axis, the underlying as a dotted line on the left axis, entry/exit markers. Works for an exited
+ * trade (fixed) and for an open position (`load` returns `live` data; `ltp` moves it live). */
+export function TradeMtmChart({
+  contract,
+  load,
+  ltp,
+  onClose,
+}: {
+  contract: ContractInfo;
+  load: () => Promise<TradeMtm>;
+  ltp?: number;
+  onClose: () => void;
+}) {
   const [data, setData] = useState<TradeMtm | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [timeframe, setTimeframe] = useState(1);
+  const [liveMtm, setLiveMtm] = useState<number | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
+  const mtmSeriesRef = useRef<ISeriesApi<"Baseline"> | null>(null);
+  const lastTimeRef = useRef(0);
+  const loadRef = useRef(load);
+  loadRef.current = load;
 
   useEffect(() => {
-    if (item.trade_id == null) {
-      setError("No trade id for this row");
-      return;
-    }
-    api.getTradeMtm(item.trade_id).then(setData).catch((e) => setError(e.message ?? "Failed to load"));
-  }, [item.trade_id]);
+    let cancelled = false;
+    const fetchIt = () =>
+      loadRef
+        .current()
+        .then((d) => !cancelled && (setData(d), setError(null)))
+        .catch((e) => !cancelled && setError(e.message ?? "Failed to load"));
+    fetchIt();
+    const timer = setInterval(() => {
+      if (dataRef.current?.live) fetchIt();
+    }, LIVE_REFRESH_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, []);
+  const dataRef = useRef<TradeMtm | null>(null);
+  dataRef.current = data;
 
   const minTimeframe = data?.interval_minutes ?? 1;
   const points = useMemo(
@@ -124,6 +158,8 @@ export function TradeMtmChart({ item, onClose }: { item: PnlSummaryItem; onClose
       priceFormat: { type: "custom", formatter: (v: number) => Math.round(v).toLocaleString("en-IN") },
     });
     mtm.setData(points.map((p) => ({ time: p.time as UTCTimestamp, value: p.mtm })));
+    mtmSeriesRef.current = mtm;
+    lastTimeRef.current = points[points.length - 1]?.time ?? 0;
     mtm.createPriceLine({ price: 0, color: "#9ca3af", lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false });
 
     // Entry/exit markers, placed on the nearest plotted point at or before each fill.
@@ -146,8 +182,30 @@ export function TradeMtmChart({ item, onClose }: { item: PnlSummaryItem; onClose
       ro.disconnect();
       chart.remove();
       chartRef.current = null;
+      mtmSeriesRef.current = null;
     };
   }, [data, points]);
+
+  // Open position: move the last point with each live tick (one point per timeframe bucket).
+  useEffect(() => {
+    const live = data?.live;
+    if (!live || ltp === undefined) return;
+    const value = Math.round((live.realized + (ltp - live.avg_price) * live.quantity * live.multiplier) * 100) / 100;
+    setLiveMtm(value);
+    const series = mtmSeriesRef.current;
+    if (!series) return;
+    const size = Math.max(timeframe, minTimeframe) * 60;
+    const now = Math.floor(Date.now() / 1000);
+    const bucketEnd = Math.floor(now / size) * size + size - 1;
+    const t = Math.max(bucketEnd, lastTimeRef.current);
+    lastTimeRef.current = t;
+    series.update({ time: t as UTCTimestamp, value });
+  }, [ltp, data, timeframe, minTimeframe]);
+
+  const isLive = !!data?.live;
+  const currentMtm = isLive ? liveMtm ?? data!.final_mtm : data?.final_mtm ?? 0;
+  const maxMtm = data ? Math.max(data.max_mtm, isLive ? currentMtm : -Infinity) : 0;
+  const minMtm = data ? Math.min(data.min_mtm, isLive ? currentMtm : Infinity) : 0;
 
   const first = data?.points[0]?.time;
   const last = data?.points[data.points.length - 1]?.time;
@@ -161,11 +219,15 @@ export function TradeMtmChart({ item, onClose }: { item: PnlSummaryItem; onClose
         <div className="flex flex-wrap items-center gap-3 border-b border-gray-100 px-4 py-3">
           <div className="min-w-0">
             <div className="truncate text-sm font-semibold text-gray-800">
-              MTM · {formatContractLabel(item)} <span className="font-normal text-gray-400">{item.exchange}</span>
+              {isLive && (
+                <span className="mr-1.5 rounded bg-loss/10 px-1.5 py-0.5 text-[11px] font-semibold text-loss">LIVE</span>
+              )}
+              MTM · {formatContractLabel(contract)}{" "}
+              <span className="font-normal text-gray-400">{contract.exchange}</span>
             </div>
             {first && last && (
               <div className="text-xs text-gray-400">
-                {istTime(first, true)} → {istTime(last, true)} IST
+                {istTime(first, true)} → {isLive ? "now" : `${istTime(last, true)} IST`}
                 {data?.underlying_symbol && <> · dotted line: {data.underlying_symbol}</>}
               </div>
             )}
@@ -189,15 +251,15 @@ export function TradeMtmChart({ item, onClose }: { item: PnlSummaryItem; onClose
           {data && (
             <div className="ml-auto flex items-center gap-4 text-sm">
               <span className="text-gray-500">
-                Max MTM : <span className="font-medium text-gain">{money(data.max_mtm)}</span>
+                Max MTM : <span className="font-medium text-gain">{money(maxMtm)}</span>
               </span>
               <span className="text-gray-500">
-                Min MTM : <span className="font-medium text-loss">{money(data.min_mtm)}</span>
+                Min MTM : <span className="font-medium text-loss">{money(minMtm)}</span>
               </span>
               <span className="text-gray-500">
-                Exit P&amp;L :{" "}
-                <span className={`font-medium ${data.final_mtm >= 0 ? "text-gain" : "text-loss"}`}>
-                  {money(data.final_mtm)}
+                {isLive ? "MTM now" : "Exit P&L"} :{" "}
+                <span className={`font-medium ${currentMtm >= 0 ? "text-gain" : "text-loss"}`}>
+                  {money(currentMtm)}
                 </span>
               </span>
             </div>
@@ -220,6 +282,7 @@ export function TradeMtmChart({ item, onClose }: { item: PnlSummaryItem; onClose
         </div>
         <div className="border-t border-gray-100 px-4 py-2 text-[11px] text-gray-400">
           MTM is gross (before charges), marked at each candle close. Arrows mark the entry and exit fills.
+          {isLive && " Live: the last point follows the market price; the history refreshes every minute."}
         </div>
       </div>
     </div>,

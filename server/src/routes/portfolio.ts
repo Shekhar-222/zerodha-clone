@@ -2,7 +2,7 @@ import { Router } from "express";
 import { getPositions, getHoldings, getPnlSummary } from "../services/portfolioService";
 import { getFunds, getTransactions, resetAccount } from "../services/fundsService";
 import { setPositionExits, OrderValidationError } from "../services/ordersService";
-import { getTradeMtm, MtmUnavailableError } from "../services/mtmService";
+import { getTradeMtm, getPositionMtm, MtmUnavailableError } from "../services/mtmService";
 
 export const portfolioRouter = Router();
 
@@ -59,6 +59,20 @@ portfolioRouter.get("/trades/:id/mtm", async (req, res) => {
     } else {
       console.error("[mtm] failed to build trade MTM", err);
       res.status(500).json({ error: "Failed to load the trade's MTM" });
+    }
+  }
+});
+
+// MTM so far of a still-open position (entry up to now), for its live chart.
+portfolioRouter.get("/positions/:token/:product/mtm", async (req, res) => {
+  try {
+    res.json(await getPositionMtm(Number(req.params.token), req.params.product));
+  } catch (err: any) {
+    if (err instanceof MtmUnavailableError) {
+      res.status(404).json({ error: err.message });
+    } else {
+      console.error("[mtm] failed to build position MTM", err);
+      res.status(500).json({ error: "Failed to load the position's MTM" });
     }
   }
 });

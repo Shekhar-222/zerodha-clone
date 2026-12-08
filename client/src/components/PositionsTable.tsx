@@ -3,6 +3,8 @@ import { api, Instrument, Position } from "../api";
 import { EmptyState } from "./EmptyState";
 import { OrderWindow } from "./OrderWindow";
 import { PositionExitDialog } from "./PositionExitDialog";
+import { TradeMtmChart } from "./TradeMtmChart";
+import { LineChart } from "lucide-react";
 import { formatContractLabel } from "../formatContract";
 import { mcxUnitMultiplier } from "../mcxLotSizes";
 
@@ -82,6 +84,7 @@ export function PositionsTable({
 }) {
   const [exiting, setExiting] = useState<Position | null>(null);
   const [protecting, setProtecting] = useState<Position | null>(null);
+  const [charting, setCharting] = useState<Position | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [instantExitingIds, setInstantExitingIds] = useState<Set<number>>(new Set());
   const [exitError, setExitError] = useState<string | null>(null);
@@ -189,7 +192,7 @@ export function PositionsTable({
             <th className="py-2 font-normal">Margin used</th>
             <th className="py-2 font-normal">P&L %</th>
             <th className="py-2 font-normal">SL / Target</th>
-            <th className="w-24 py-2 font-normal"></th>
+            <th className="w-32 py-2 font-normal"></th>
           </tr>
         </thead>
         <tbody>
@@ -270,6 +273,13 @@ export function PositionsTable({
                   }`}
                 >
                   <button
+                    onClick={() => setCharting(p)}
+                    title="Live MTM chart of this position"
+                    className="mr-1 rounded border border-gray-200 px-1.5 py-1 align-middle text-gray-500 hover:bg-gray-50 hover:text-link"
+                  >
+                    <LineChart size={13} />
+                  </button>
+                  <button
                     onClick={() => setProtecting(p)}
                     title="Add or change stoploss / target"
                     className="mr-1 rounded border border-gray-200 px-2 py-1 text-xs text-gray-700 hover:bg-gray-50"
@@ -335,6 +345,15 @@ export function PositionsTable({
             Exit {selected.size} position{selected.size > 1 ? "s" : ""}
           </button>
         </div>
+      )}
+
+      {charting && (
+        <TradeMtmChart
+          contract={charting}
+          load={() => api.getPositionMtm(charting.instrument_token, charting.product)}
+          ltp={ltpByToken[charting.instrument_token]}
+          onClose={() => setCharting(null)}
+        />
       )}
 
       {protecting && (

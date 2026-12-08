@@ -153,6 +153,8 @@ export type TradeMtm = {
   max_mtm: number;
   min_mtm: number;
   final_mtm: number;
+  /** Open positions only — live MTM = realized + (ltp - avg_price) * quantity * multiplier. */
+  live: { instrument_token: number; realized: number; avg_price: number; quantity: number; multiplier: number } | null;
 };
 
 export type Transaction = {
@@ -286,6 +288,8 @@ export const api = {
   getHoldings: () => request<Holding[]>("/api/portfolio/holdings"),
   getFunds: () => request<Funds>("/api/portfolio/funds"),
   getTransactions: () => request<Transaction[]>("/api/portfolio/transactions"),
+  getPositionMtm: (instrumentToken: number, product: string) =>
+    request<TradeMtm>(`/api/portfolio/positions/${instrumentToken}/${product}/mtm`),
   getTradeMtm: (tradeId: number) => request<TradeMtm>(`/api/portfolio/trades/${tradeId}/mtm`),
   getPnlSummary: () => request<PnlSummaryItem[]>("/api/portfolio/pnl-summary"),
   resetAccount: () => request<{ ok: boolean }>("/api/portfolio/reset", { method: "POST" }),

@@ -3,6 +3,7 @@ import { config } from "../config";
 import { kite } from "../kite/kiteClient";
 import { getInstrumentByToken, getSettlementUnderlying } from "../kite/instruments";
 import { mcxUnitMultiplier } from "./mcxLotSizes";
+import { getCachedLtp } from "../kite/ticker";
 
 /**
  * Minute-by-minute MTM of one exited trade, for the "MTM swings" chart: from the fill that
@@ -35,7 +36,11 @@ export type TradeMtm = {
   fills: { time: number; side: "BUY" | "SELL"; quantity: number; price: number }[];
   max_mtm: number;
   min_mtm: number;
+  /** Exited trade: booked P&L. Open position: MTM at the last price. */
   final_mtm: number;
+  /** Open positions only: what the client needs to move the last point with live ticks —
+   * MTM = realized + (ltp - avg_price) * quantity * multiplier. */
+  live: { instrument_token: number; realized: number; avg_price: number; quantity: number; multiplier: number } | null;
 };
 
 // Kite serves at most ~60 days of 1-minute candles per request.
@@ -78,6 +83,31 @@ async function candles(
     .sort((a, b) => a.start - b.start);
 }
 
+type Fills = Fill[];
+
+function loadFills(userId: number, instrumentToken: number, product: string): Fills {
+  return db
+    .prepare(
+      `SELECT id, transaction_type, quantity, price, executed_at FROM trade_history
+       WHERE user_id = ? AND instrument_token = ? AND product = ?
+       ORDER BY executed_at ASC, id ASC`
+    )
+    .all(userId, instrumentToken, product) as Fills;
+}
+
+/** The round trip ending at fills[endIdx]: from the last fill that opened the position from
+ * flat, through every add and partial exit, up to and including fills[endIdx]. */
+function roundTrip(fills: Fills, endIdx: number): Fills {
+  let qty = 0;
+  let startIdx = 0;
+  for (let i = 0; i <= endIdx; i++) {
+    if (qty === 0) startIdx = i;
+    qty += fills[i].transaction_type === "BUY" ? fills[i].quantity : -fills[i].quantity;
+  }
+  return fills.slice(startIdx, endIdx + 1);
+}
+
+/** MTM chart for one exited trade (its exit's trade_history id). Cached: it never changes. */
 export async function getTradeMtm(tradeId: number, userId: number = config.defaultUserId): Promise<TradeMtm> {
   const cached = cache.get(tradeId);
   if (cached) return cached;
@@ -87,50 +117,63 @@ export async function getTradeMtm(tradeId: number, userId: number = config.defau
     .get(tradeId, userId) as (Fill & { instrument_token: number; product: string }) | undefined;
   if (!exit) throw new MtmUnavailableError("Trade not found");
 
-  const fills = db
-    .prepare(
-      `SELECT id, transaction_type, quantity, price, executed_at FROM trade_history
-       WHERE user_id = ? AND instrument_token = ? AND product = ?
-       ORDER BY executed_at ASC, id ASC`
-    )
-    .all(userId, exit.instrument_token, exit.product) as Fill[];
-
-  // Find the round trip: walk the running quantity up to the exit fill, remembering the last
-  // fill that opened the position from flat.
-  const exitIdx = fills.findIndex((f) => f.id === exit.id);
-  let qty = 0;
-  let startIdx = 0;
-  for (let i = 0; i <= exitIdx; i++) {
-    if (qty === 0) startIdx = i;
-    qty += fills[i].transaction_type === "BUY" ? fills[i].quantity : -fills[i].quantity;
-  }
-  const tripFills = fills.slice(startIdx, exitIdx + 1);
+  const fills = loadFills(userId, exit.instrument_token, exit.product);
+  const tripFills = roundTrip(fills, fills.findIndex((f) => f.id === exit.id));
   if (tripFills.length < 2) throw new MtmUnavailableError("This exit has no matching entry to chart");
 
-  const instrument = getInstrumentByToken(exit.instrument_token) as
+  const result = await buildMtm(exit.instrument_token, tripFills, utcSeconds(exit.executed_at), null);
+  cache.set(tradeId, result);
+  return result;
+}
+
+/** MTM chart for a still-open position: from its entry up to now, last point at the live price. */
+export async function getPositionMtm(
+  instrumentToken: number,
+  product: string,
+  userId: number = config.defaultUserId
+): Promise<TradeMtm> {
+  const fills = loadFills(userId, instrumentToken, product);
+  const qty = fills.reduce((q, f) => q + (f.transaction_type === "BUY" ? f.quantity : -f.quantity), 0);
+  if (fills.length === 0 || qty === 0) throw new MtmUnavailableError("No open position to chart");
+  const tripFills = roundTrip(fills, fills.length - 1);
+
+  const ltp = getCachedLtp(instrumentToken);
+  return buildMtm(instrumentToken, tripFills, Math.floor(Date.now() / 1000), ltp ?? null);
+}
+
+/**
+ * Replays the round trip's fills against the instrument's candles from the entry fill up to
+ * `endTime`. For an exited trade `endTime` is the exit fill and the last point is the booked
+ * P&L; for an open position it's now, and the last point is marked at `liveLtp` (or the last
+ * candle close if no live price is known).
+ */
+async function buildMtm(instrumentToken: number, tripFills: Fills, endTime: number, liveLtp: number | null): Promise<TradeMtm> {
+  const instrument = getInstrumentByToken(instrumentToken) as
     | { tradingsymbol: string; exchange: string; name: string | null; instrument_type: string; expiry: string | null }
     | undefined;
   if (!instrument) throw new MtmUnavailableError("Unknown instrument");
   const multiplier = mcxUnitMultiplier(instrument.exchange, instrument.name);
+  const isOpen = tripFills.reduce((q, f) => q + (f.transaction_type === "BUY" ? f.quantity : -f.quantity), 0) !== 0;
 
   const entryTime = utcSeconds(tripFills[0].executed_at);
-  const exitTime = utcSeconds(exit.executed_at);
-  const spanDays = (exitTime - entryTime) / 86400;
+  const spanDays = (endTime - entryTime) / 86400;
   const interval = spanDays > MAX_MINUTE_SPAN_DAYS ? "60minute" : "minute";
   const step = interval === "minute" ? 60 : 3600;
   const from = entryTime - (entryTime % step);
 
   let own: { start: number; close: number }[];
   try {
-    own = await candles(exit.instrument_token, interval, from, exitTime);
+    own = await candles(instrumentToken, interval, from, endTime);
   } catch (err: any) {
     throw new MtmUnavailableError(
       `Kite has no minute prices for ${instrument.tradingsymbol}` +
-        (instrument.expiry ? " (it has expired — Kite doesn't keep history for expired contracts)" : "") +
+        (instrument.expiry && instrument.expiry < new Date().toISOString().slice(0, 10)
+          ? " (it has expired — Kite doesn't keep history for expired contracts)"
+          : "") +
         (err?.message ? `: ${err.message}` : "")
     );
   }
-  if (own.length === 0) {
+  if (own.length === 0 && !isOpen) {
     throw new MtmUnavailableError(`Kite returned no minute prices for ${instrument.tradingsymbol} in this period`);
   }
 
@@ -138,9 +181,9 @@ export async function getTradeMtm(tradeId: number, userId: number = config.defau
   const isFno = ["FUT", "CE", "PE"].includes(instrument.instrument_type);
   const underlying = isFno ? getSettlementUnderlying(instrument) : undefined;
   let underlyingCandles: { start: number; close: number }[] = [];
-  if (underlying && underlying.instrument_token !== exit.instrument_token) {
+  if (underlying && underlying.instrument_token !== instrumentToken) {
     try {
-      underlyingCandles = await candles(underlying.instrument_token, interval, from, exitTime);
+      underlyingCandles = await candles(underlying.instrument_token, interval, from, endTime);
     } catch {
       // The MTM line is still useful without the underlying.
     }
@@ -183,17 +226,24 @@ export async function getTradeMtm(tradeId: number, userId: number = config.defau
   points.push({ time: entryTime, mtm: round(mtmAt(tripFills[0].price)), underlying: underlyingAt(entryTime) });
   for (const c of own) {
     const markTime = c.start + step - 1;
-    if (markTime <= entryTime || markTime >= exitTime) continue;
+    if (markTime <= entryTime || markTime >= endTime) continue;
     applyFillsUntil(markTime);
     points.push({ time: markTime, mtm: round(mtmAt(c.close)), underlying: underlyingAt(c.start) });
   }
-  applyFillsUntil(exitTime);
-  const finalMtm = round(realized);
-  if (exitTime > points[points.length - 1].time) {
-    points.push({ time: exitTime, mtm: finalMtm, underlying: underlyingAt(exitTime) });
+  applyFillsUntil(endTime);
+
+  let finalMtm: number;
+  if (isOpen) {
+    const mark = liveLtp ?? own[own.length - 1]?.close ?? avg;
+    finalMtm = round(mtmAt(mark));
+  } else {
+    finalMtm = round(realized);
+  }
+  if (endTime > points[points.length - 1].time) {
+    points.push({ time: endTime, mtm: finalMtm, underlying: underlyingAt(endTime) });
   }
 
-  const result: TradeMtm = {
+  return {
     tradingsymbol: instrument.tradingsymbol,
     exchange: instrument.exchange,
     underlying_symbol: underlyingCandles.length > 0 ? underlying!.tradingsymbol : null,
@@ -208,7 +258,8 @@ export async function getTradeMtm(tradeId: number, userId: number = config.defau
     max_mtm: Math.max(...points.map((p) => p.mtm)),
     min_mtm: Math.min(...points.map((p) => p.mtm)),
     final_mtm: finalMtm,
+    live: isOpen
+      ? { instrument_token: instrumentToken, realized: round(realized), avg_price: avg, quantity: position, multiplier }
+      : null,
   };
-  cache.set(tradeId, result);
-  return result;
 }

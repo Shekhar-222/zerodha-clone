@@ -182,7 +182,13 @@ export function PnlSummary() {
         ))}
       </div>
 
-      {mtmFor && <TradeMtmChart item={mtmFor} onClose={() => setMtmFor(null)} />}
+      {mtmFor && mtmFor.trade_id != null && (
+        <TradeMtmChart
+          contract={mtmFor}
+          load={() => api.getTradeMtm(mtmFor.trade_id!)}
+          onClose={() => setMtmFor(null)}
+        />
+      )}
 
       {totalPages > 1 && (
         <div className="flex items-center justify-between pt-3 text-sm">

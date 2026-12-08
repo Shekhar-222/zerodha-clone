@@ -137,6 +137,22 @@ export type PnlSummaryItem = {
   charges: number;
   net_pnl: number;
   margin_used?: number | null;
+  /** Exit trade's id (closed rows) — used to load its MTM chart. */
+  trade_id?: number | null;
+  instrument_token?: number | null;
+};
+
+export type TradeMtm = {
+  tradingsymbol: string;
+  exchange: string;
+  underlying_symbol: string | null;
+  interval_minutes: number;
+  /** time = unix seconds (UTC). */
+  points: { time: number; mtm: number; underlying: number | null }[];
+  fills: { time: number; side: "BUY" | "SELL"; quantity: number; price: number }[];
+  max_mtm: number;
+  min_mtm: number;
+  final_mtm: number;
 };
 
 export type Transaction = {
@@ -270,6 +286,7 @@ export const api = {
   getHoldings: () => request<Holding[]>("/api/portfolio/holdings"),
   getFunds: () => request<Funds>("/api/portfolio/funds"),
   getTransactions: () => request<Transaction[]>("/api/portfolio/transactions"),
+  getTradeMtm: (tradeId: number) => request<TradeMtm>(`/api/portfolio/trades/${tradeId}/mtm`),
   getPnlSummary: () => request<PnlSummaryItem[]>("/api/portfolio/pnl-summary"),
   resetAccount: () => request<{ ok: boolean }>("/api/portfolio/reset", { method: "POST" }),
 };

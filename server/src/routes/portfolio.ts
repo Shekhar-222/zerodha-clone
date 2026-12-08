@@ -2,6 +2,7 @@ import { Router } from "express";
 import { getPositions, getHoldings, getPnlSummary } from "../services/portfolioService";
 import { getFunds, getTransactions, resetAccount } from "../services/fundsService";
 import { setPositionExits, OrderValidationError } from "../services/ordersService";
+import { getTradeMtm, MtmUnavailableError } from "../services/mtmService";
 
 export const portfolioRouter = Router();
 
@@ -46,6 +47,20 @@ portfolioRouter.get("/transactions", (_req, res) => {
 
 portfolioRouter.get("/pnl-summary", (_req, res) => {
   res.json(getPnlSummary());
+});
+
+// Minute-by-minute MTM of one exited trade (id = the exit's trade_history id), for its chart.
+portfolioRouter.get("/trades/:id/mtm", async (req, res) => {
+  try {
+    res.json(await getTradeMtm(Number(req.params.id)));
+  } catch (err: any) {
+    if (err instanceof MtmUnavailableError) {
+      res.status(404).json({ error: err.message });
+    } else {
+      console.error("[mtm] failed to build trade MTM", err);
+      res.status(500).json({ error: "Failed to load the trade's MTM" });
+    }
+  }
 });
 
 portfolioRouter.post("/reset", (_req, res) => {

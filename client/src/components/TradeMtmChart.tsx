@@ -1,0 +1,228 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  BaselineSeries,
+  createChart,
+  createSeriesMarkers,
+  IChartApi,
+  LineSeries,
+  LineStyle,
+  SeriesMarker,
+  Time,
+  UTCTimestamp,
+} from "lightweight-charts";
+import { X } from "lucide-react";
+import { api, PnlSummaryItem, TradeMtm } from "../api";
+import { formatContractLabel } from "../formatContract";
+
+const GAIN = "#00a862";
+const LOSS = "#eb5b3c";
+const IST = "Asia/Kolkata";
+const TIMEFRAMES = [1, 2, 3, 5, 15];
+
+function istTime(t: number, withDate = false): string {
+  return new Date(t * 1000).toLocaleString("en-IN", {
+    timeZone: IST,
+    ...(withDate ? { day: "2-digit", month: "short" } : {}),
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+function money(n: number): string {
+  return `${n < 0 ? "-" : ""}₹${Math.abs(n).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+}
+
+/** Thins 1-minute points to one per N-minute bucket (its last point), always keeping the entry
+ * and exit points so the line still starts at 0 and ends at the booked P&L. */
+function resample(points: TradeMtm["points"], minutes: number): TradeMtm["points"] {
+  if (minutes <= 1 || points.length <= 2) return points;
+  const size = minutes * 60;
+  const out: TradeMtm["points"] = [points[0]];
+  for (let i = 1; i < points.length - 1; i++) {
+    const bucket = Math.floor(points[i].time / size);
+    const nextBucket = Math.floor(points[i + 1].time / size);
+    if (bucket !== nextBucket) out.push(points[i]);
+  }
+  out.push(points[points.length - 1]);
+  return out;
+}
+
+/** Stockmock-style MTM chart for one exited trade: running P&L (green above 0, red below) on
+ * the right axis, the underlying as a dotted line on the left axis, entry/exit markers. */
+export function TradeMtmChart({ item, onClose }: { item: PnlSummaryItem; onClose: () => void }) {
+  const [data, setData] = useState<TradeMtm | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [timeframe, setTimeframe] = useState(1);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+
+  useEffect(() => {
+    if (item.trade_id == null) {
+      setError("No trade id for this row");
+      return;
+    }
+    api.getTradeMtm(item.trade_id).then(setData).catch((e) => setError(e.message ?? "Failed to load"));
+  }, [item.trade_id]);
+
+  const minTimeframe = data?.interval_minutes ?? 1;
+  const points = useMemo(
+    () => (data ? resample(data.points, Math.max(timeframe, minTimeframe)) : []),
+    [data, timeframe, minTimeframe]
+  );
+
+  useEffect(() => {
+    if (!data || !containerRef.current) return;
+    const el = containerRef.current;
+    const chart = createChart(el, {
+      width: el.clientWidth,
+      height: el.clientHeight,
+      layout: { background: { color: "#ffffff" }, textColor: "#5a5a5a" },
+      grid: { vertLines: { visible: false }, horzLines: { color: "#eeeeee", style: LineStyle.Dashed } },
+      leftPriceScale: { visible: data.underlying_symbol !== null, borderVisible: false },
+      rightPriceScale: { visible: true, borderVisible: false },
+      timeScale: {
+        timeVisible: true,
+        secondsVisible: true,
+        tickMarkFormatter: (t: Time) => istTime(t as number),
+      },
+      localization: { timeFormatter: (t: Time) => istTime(t as number, true) },
+      handleScroll: false,
+      handleScale: false,
+    });
+    chartRef.current = chart;
+
+    if (data.underlying_symbol) {
+      const underlying = chart.addSeries(LineSeries, {
+        priceScaleId: "left",
+        color: "#6b7280",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dotted,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        title: data.underlying_symbol,
+      });
+      underlying.setData(
+        points
+          .filter((p) => p.underlying !== null)
+          .map((p) => ({ time: p.time as UTCTimestamp, value: p.underlying as number }))
+      );
+    }
+
+    const mtm = chart.addSeries(BaselineSeries, {
+      priceScaleId: "right",
+      baseValue: { type: "price", price: 0 },
+      topLineColor: GAIN,
+      bottomLineColor: LOSS,
+      topFillColor1: "rgba(0,168,98,0.08)",
+      topFillColor2: "rgba(0,168,98,0.02)",
+      bottomFillColor1: "rgba(235,91,60,0.02)",
+      bottomFillColor2: "rgba(235,91,60,0.08)",
+      lineWidth: 2,
+      priceFormat: { type: "custom", formatter: (v: number) => Math.round(v).toLocaleString("en-IN") },
+    });
+    mtm.setData(points.map((p) => ({ time: p.time as UTCTimestamp, value: p.mtm })));
+    mtm.createPriceLine({ price: 0, color: "#9ca3af", lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false });
+
+    // Entry/exit markers, placed on the nearest plotted point at or before each fill.
+    const markers: SeriesMarker<Time>[] = data.fills.map((f) => {
+      const at = [...points].reverse().find((p) => p.time <= f.time) ?? points[0];
+      return {
+        time: at.time as UTCTimestamp,
+        position: f.side === "BUY" ? "belowBar" : "aboveBar",
+        shape: f.side === "BUY" ? "arrowUp" : "arrowDown",
+        color: f.side === "BUY" ? "#387ed1" : LOSS,
+        text: `${f.side === "BUY" ? "B" : "S"} ${f.quantity} @ ${f.price}`,
+      };
+    });
+    createSeriesMarkers(mtm, markers);
+
+    chart.timeScale().fitContent();
+    const ro = new ResizeObserver(() => chart.applyOptions({ width: el.clientWidth, height: el.clientHeight }));
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      chart.remove();
+      chartRef.current = null;
+    };
+  }, [data, points]);
+
+  const first = data?.points[0]?.time;
+  const last = data?.points[data.points.length - 1]?.time;
+
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4" onClick={onClose}>
+      <div
+        className="flex h-[85vh] max-h-[720px] w-full max-w-[1200px] flex-col rounded-md bg-white shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex flex-wrap items-center gap-3 border-b border-gray-100 px-4 py-3">
+          <div className="min-w-0">
+            <div className="truncate text-sm font-semibold text-gray-800">
+              MTM · {formatContractLabel(item)} <span className="font-normal text-gray-400">{item.exchange}</span>
+            </div>
+            {first && last && (
+              <div className="text-xs text-gray-400">
+                {istTime(first, true)} → {istTime(last, true)} IST
+                {data?.underlying_symbol && <> · dotted line: {data.underlying_symbol}</>}
+              </div>
+            )}
+          </div>
+
+          <div className="ml-4 flex gap-1.5">
+            {TIMEFRAMES.map((m) => (
+              <button
+                key={m}
+                onClick={() => setTimeframe(m)}
+                disabled={m < minTimeframe}
+                className={`rounded px-2.5 py-1 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-30 ${
+                  Math.max(timeframe, minTimeframe) === m ? "bg-link/10 text-link" : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+                }`}
+              >
+                {m}m
+              </button>
+            ))}
+          </div>
+
+          {data && (
+            <div className="ml-auto flex items-center gap-4 text-sm">
+              <span className="text-gray-500">
+                Max MTM : <span className="font-medium text-gain">{money(data.max_mtm)}</span>
+              </span>
+              <span className="text-gray-500">
+                Min MTM : <span className="font-medium text-loss">{money(data.min_mtm)}</span>
+              </span>
+              <span className="text-gray-500">
+                Exit P&amp;L :{" "}
+                <span className={`font-medium ${data.final_mtm >= 0 ? "text-gain" : "text-loss"}`}>
+                  {money(data.final_mtm)}
+                </span>
+              </span>
+            </div>
+          )}
+          <button onClick={onClose} className="ml-2 text-gray-400 hover:text-gray-700" title="Close">
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="relative flex-1 p-3">
+          {!data && !error && (
+            <div className="absolute inset-0 flex items-center justify-center text-sm text-gray-400">Loading MTM…</div>
+          )}
+          {error && (
+            <div className="absolute inset-0 flex items-center justify-center px-8 text-center text-sm text-loss">
+              {error}
+            </div>
+          )}
+          <div ref={containerRef} className="h-full w-full" />
+        </div>
+        <div className="border-t border-gray-100 px-4 py-2 text-[11px] text-gray-400">
+          MTM is gross (before charges), marked at each candle close. Arrows mark the entry and exit fills.
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}

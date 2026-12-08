@@ -279,9 +279,14 @@ export type PnlSummaryItem = {
    * for a still-open position). Null for equity, and for closed F&O trades placed before this
    * field existed (backfilled separately, approximated from today's margin rates). */
   margin_used: number | null;
+  /** trade_history id of the exit trade (closed rows) — used to fetch its MTM chart. */
+  trade_id: number | null;
+  instrument_token: number | null;
 };
 
 type ClosingEvent = {
+  trade_id: number;
+  instrument_token: number;
   tradingsymbol: string;
   exchange: string;
   product: string;
@@ -314,13 +319,15 @@ type ClosingEvent = {
 function replayClosedTrades(userId: number): { events: ClosingEvent[] } {
   const trades = db
     .prepare(
-      `SELECT th.tradingsymbol, th.exchange, th.product, th.transaction_type, th.quantity, th.price, th.charges, th.executed_at, th.margin_used,
+      `SELECT th.id, th.instrument_token, th.tradingsymbol, th.exchange, th.product, th.transaction_type, th.quantity, th.price, th.charges, th.executed_at, th.margin_used,
               i.name, i.instrument_type, i.lot_size, i.expiry, i.strike
        FROM trade_history th
        LEFT JOIN instruments i ON i.instrument_token = th.instrument_token
        WHERE th.user_id = ? ORDER BY th.executed_at ASC, th.id ASC`
     )
     .all(userId) as {
+    id: number;
+    instrument_token: number;
     tradingsymbol: string;
     exchange: string;
     product: string;
@@ -393,6 +400,8 @@ function replayClosedTrades(userId: number): { events: ClosingEvent[] } {
     // still cost real charges that shouldn't silently disappear.
     if (result.closingQty > 0) {
       events.push({
+        trade_id: trade.id,
+        instrument_token: trade.instrument_token,
         tradingsymbol: trade.tradingsymbol,
         exchange: trade.exchange,
         name: trade.name,
@@ -439,6 +448,8 @@ export function getPnlSummary(userId: number = config.defaultUserId): PnlSummary
     charges: e.totalCharges,
     net_pnl: e.grossPnl - e.totalCharges,
     margin_used: e.margin_used,
+    trade_id: e.trade_id,
+    instrument_token: e.instrument_token,
   }));
 
   // Open positions are shown on the Positions tab already — this list is exited trades only.

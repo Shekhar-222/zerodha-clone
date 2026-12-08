@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, PnlSummaryItem } from "../api";
 import { ContractLabel } from "./ContractLabel";
+import { TradeMtmChart } from "./TradeMtmChart";
+import { LineChart } from "lucide-react";
 
 // NFO F&O quantity is real units (e.g. 500 shares = 1 lot of RELIANCE) — divide by lot_size
 // to show lots. MCX quantity already IS a lot count (Kite's order/margin API treats it that
@@ -90,6 +92,7 @@ const PAGE_SIZE = 20;
 export function PnlSummary() {
   const [items, setItems] = useState<PnlSummaryItem[] | null>(null);
   const [page, setPage] = useState(1);
+  const [mtmFor, setMtmFor] = useState<PnlSummaryItem | null>(null);
 
   useEffect(() => {
     api.getPnlSummary().then(setItems).catch(console.error);
@@ -118,6 +121,7 @@ export function PnlSummary() {
           <span className="w-24 whitespace-nowrap text-right">Incl. charges</span>
           <span className="w-20 whitespace-nowrap text-right">P&amp;L %</span>
           <span className="w-24 whitespace-nowrap text-right">Margin used</span>
+          <span className="w-8" />
         </div>
       </div>
       <div className="divide-y divide-gray-100">
@@ -162,10 +166,23 @@ export function PnlSummary() {
                   ? `₹${item.margin_used.toLocaleString("en-IN", { maximumFractionDigits: 0 })}`
                   : "—"}
               </span>
+              <span className="flex w-8 justify-end">
+                {item.status === "closed" && item.trade_id != null && (
+                  <button
+                    onClick={() => setMtmFor(item)}
+                    title="MTM swings during this trade"
+                    className="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-link"
+                  >
+                    <LineChart size={15} />
+                  </button>
+                )}
+              </span>
             </div>
           </div>
         ))}
       </div>
+
+      {mtmFor && <TradeMtmChart item={mtmFor} onClose={() => setMtmFor(null)} />}
 
       {totalPages > 1 && (
         <div className="flex items-center justify-between pt-3 text-sm">

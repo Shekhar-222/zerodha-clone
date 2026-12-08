@@ -192,7 +192,7 @@ export function PositionsTable({
             <th className="py-2 font-normal">Margin used</th>
             <th className="py-2 font-normal">P&L %</th>
             <th className="py-2 font-normal">SL / Target</th>
-            <th className="w-32 py-2 font-normal"></th>
+            <th className="w-24 py-2 font-normal"></th>
           </tr>
         </thead>
         <tbody>
@@ -222,6 +222,14 @@ export function PositionsTable({
                 <td className="py-2.5 text-left">
                   <span className="font-medium text-gray-800">{formatContractLabel(p)}</span>{" "}
                   <span className="text-xs text-gray-400">{p.exchange}</span>
+                  <button
+                    onClick={() => setCharting(p)}
+                    title="Live MTM chart of this position"
+                    className="ml-2 inline-flex items-center gap-1 rounded border border-gray-200 px-1.5 py-0.5 align-middle text-[11px] text-gray-500 hover:border-link hover:text-link"
+                  >
+                    <LineChart size={12} />
+                    MTM
+                  </button>
                 </td>
                 <td
                   className={`py-2.5 tabular-nums font-medium ${
@@ -272,13 +280,6 @@ export function PositionsTable({
                     instantExitingIds.has(p.id) ? "opacity-100" : "opacity-0"
                   }`}
                 >
-                  <button
-                    onClick={() => setCharting(p)}
-                    title="Live MTM chart of this position"
-                    className="mr-1 rounded border border-gray-200 px-1.5 py-1 align-middle text-gray-500 hover:bg-gray-50 hover:text-link"
-                  >
-                    <LineChart size={13} />
-                  </button>
                   <button
                     onClick={() => setProtecting(p)}
                     title="Add or change stoploss / target"

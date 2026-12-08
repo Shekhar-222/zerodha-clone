@@ -155,6 +155,14 @@ export type TradeMtm = {
   final_mtm: number;
   /** Open positions only — live MTM = realized + (ltp - avg_price) * quantity * multiplier. */
   live: { instrument_token: number; realized: number; avg_price: number; quantity: number; multiplier: number } | null;
+  /** Exited trades: MTM had the position been held through the next trading session. */
+  after_exit: {
+    points: { time: number; mtm: number; underlying: number | null }[];
+    until_date: string | null;
+    max_mtm: number;
+    min_mtm: number;
+    final_mtm: number;
+  } | null;
 };
 
 export type Transaction = {

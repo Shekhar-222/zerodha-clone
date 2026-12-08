@@ -20,6 +20,7 @@ const GAIN = "#00a862";
 const LOSS = "#eb5b3c";
 const IST = "Asia/Kolkata";
 const TIMEFRAMES = [1, 2, 3, 5, 15];
+const HELD = "#7c3aed"; // "if held" line after the exit
 
 function istTime(t: number, withDate = false): string {
   return new Date(t * 1000).toLocaleString("en-IN", {
@@ -75,6 +76,7 @@ export function TradeMtmChart({
   const [error, setError] = useState<string | null>(null);
   const [timeframe, setTimeframe] = useState(1);
   const [liveMtm, setLiveMtm] = useState<number | null>(null);
+  const [showHeld, setShowHeld] = useState(true);
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const mtmSeriesRef = useRef<ISeriesApi<"Baseline"> | null>(null);
@@ -105,6 +107,13 @@ export function TradeMtmChart({
   const points = useMemo(
     () => (data ? resample(data.points, Math.max(timeframe, minTimeframe)) : []),
     [data, timeframe, minTimeframe]
+  );
+  const heldPoints = useMemo(
+    () =>
+      data?.after_exit && !data.live && showHeld
+        ? resample(data.after_exit.points, Math.max(timeframe, minTimeframe))
+        : [],
+    [data, timeframe, minTimeframe, showHeld]
   );
 
   useEffect(() => {
@@ -139,7 +148,7 @@ export function TradeMtmChart({
         title: data.underlying_symbol,
       });
       underlying.setData(
-        points
+        [...points, ...heldPoints.slice(1)]
           .filter((p) => p.underlying !== null)
           .map((p) => ({ time: p.time as UTCTimestamp, value: p.underlying as number }))
       );
@@ -161,6 +170,20 @@ export function TradeMtmChart({
     mtmSeriesRef.current = mtm;
     lastTimeRef.current = points[points.length - 1]?.time ?? 0;
     mtm.createPriceLine({ price: 0, color: "#9ca3af", lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false });
+
+    // Exited trade: what the MTM would have done had the position been held (starts at the exit).
+    if (heldPoints.length > 1) {
+      const held = chart.addSeries(LineSeries, {
+        priceScaleId: "right",
+        color: HELD,
+        lineWidth: 2,
+        lineStyle: LineStyle.Dashed,
+        priceLineVisible: false,
+        title: "If held",
+        priceFormat: { type: "custom", formatter: (v: number) => Math.round(v).toLocaleString("en-IN") },
+      });
+      held.setData(heldPoints.map((p) => ({ time: p.time as UTCTimestamp, value: p.mtm })));
+    }
 
     // Entry/exit markers, placed on the nearest plotted point at or before each fill.
     const markers: SeriesMarker<Time>[] = data.fills.map((f) => {
@@ -184,7 +207,7 @@ export function TradeMtmChart({
       chartRef.current = null;
       mtmSeriesRef.current = null;
     };
-  }, [data, points]);
+  }, [data, points, heldPoints]);
 
   // Open position: move the last point with each live tick (one point per timeframe bucket).
   useEffect(() => {
@@ -209,6 +232,10 @@ export function TradeMtmChart({
 
   const first = data?.points[0]?.time;
   const last = data?.points[data.points.length - 1]?.time;
+  const afterExit = !isLive ? data?.after_exit ?? null : null;
+  const heldUntil = afterExit?.until_date
+    ? new Date(afterExit.until_date + "T00:00:00").toLocaleDateString("en-IN", { day: "2-digit", month: "short" })
+    : "now";
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4" onClick={onClose}>
@@ -232,6 +259,14 @@ export function TradeMtmChart({
               </div>
             )}
           </div>
+
+          {afterExit && (
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-gray-600">
+              <input type="checkbox" checked={showHeld} onChange={(e) => setShowHeld(e.target.checked)} />
+              <span className="inline-block h-0 w-4 border-t-2 border-dashed" style={{ borderColor: HELD }} />
+              If held
+            </label>
+          )}
 
           <div className="ml-4 flex gap-1.5">
             {TIMEFRAMES.map((m) => (
@@ -262,6 +297,20 @@ export function TradeMtmChart({
                   {money(currentMtm)}
                 </span>
               </span>
+              {afterExit && showHeld && (
+                <span
+                  className="text-gray-500"
+                  title={`Had you held to ${heldUntil}: max ${money(afterExit.max_mtm)}, min ${money(afterExit.min_mtm)}`}
+                >
+                  If held to {heldUntil} :{" "}
+                  <span className="font-medium" style={{ color: HELD }}>
+                    {money(afterExit.final_mtm)}
+                  </span>{" "}
+                  <span className="text-xs text-gray-400">
+                    ({money(afterExit.min_mtm)} … {money(afterExit.max_mtm)})
+                  </span>
+                </span>
+              )}
             </div>
           )}
           <button onClick={onClose} className="ml-2 text-gray-400 hover:text-gray-700" title="Close">
@@ -283,6 +332,8 @@ export function TradeMtmChart({
         <div className="border-t border-gray-100 px-4 py-2 text-[11px] text-gray-400">
           MTM is gross (before charges), marked at each candle close. Arrows mark the entry and exit fills.
           {isLive && " Live: the last point follows the market price; the history refreshes every minute."}
+          {afterExit &&
+            " Dashed purple: the MTM had you kept the position (as it was just before the exit) for the rest of that day and the next trading session."}
         </div>
       </div>
     </div>,
